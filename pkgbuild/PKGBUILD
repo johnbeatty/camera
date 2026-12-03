@@ -1,0 +1,23 @@
+# Builds the package from this checkout (no download): the build workflow
+# and `pkgbuild/build` run it in an Arch Linux ARM container.
+pkgname=omarchy-camera
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Camera viewer for Omarchy: live picture, camera switch and shutter"
+arch=('aarch64' 'armv7h')
+url='https://github.com/johnbeatty/camera'
+license=('MIT')
+depends=('python' 'python-gobject' 'gtk3' 'gdk-pixbuf2' 'glib2' 'cairo' 'ffmpeg')
+makedepends=('make')
+
+_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+check() {
+    cd "$_root"
+    PYTHONDONTWRITEBYTECODE=1 make check
+}
+
+package() {
+    make -C "$_root" DESTDIR="$pkgdir" install
+    install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

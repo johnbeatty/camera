@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+Comment=See what the cameras see, and take photos
+Exec=omarchy-camera
+Icon=org.omarchy.camera
+Categories=AudioVideo;Video;Photography;
+Keywords=camera;photo;picture;selfie;webcam;
+StartupNotify=false
+StartupWMClass=org.omarchy.camera

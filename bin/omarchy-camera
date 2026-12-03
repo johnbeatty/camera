@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+
+# SPDX-License-Identifier: MIT
+# omarchy:summary=Show the live picture of this device's cameras, and take photos
+
+"""A camera viewer: one camera's live picture at a time, a button per camera, a shutter.
+
+Every V4L2 node that captures NV12 or YUYV by streaming is a camera, whatever the
+board: an ISP's Rear, Telephoto and Front, a USB webcam. The picture is turned the
+way the node's V4L2_CID_CAMERA_SENSOR_ROTATION says and mirrored for a front camera
+(V4L2_CID_CAMERA_ORIENTATION), so nothing here names a board.
+
+No numpy or pycairo is needed: libswscale (ffmpeg's) converts each frame on the
+capture thread, and the window draws it through libcairo, turning and scaling it in
+one step, both by ctypes. One node streams at a time:
+an ISP serves one camera at once, so a switch stops and closes the old node first.
+"""
+
+import ctypes
+import ctypes.util
+import datetime
+import errno
+import fcntl
+import math
+import mmap
+import os
+import re
+import select
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+VERSION = '0.1.0'
+APP_ID = 'org.omarchy.camera'
+# Turned, 1920x1080 is a 1080x1920 phone panel, pixel for pixel; the driver picks
+# its nearest mode where it has no such one.
+PREVIEW_SIZE = (1920, 1080)
+STILL_SETTLE_SECONDS = 0.8   # the first frames are dark while the firmware's AE settles
+BUFFERS = 4
+
+
+def log(message):
+    print(f'omarchy-camera: {message}', file=sys.stderr, flush=True)
+
+
+# --- V4L2 ------------------------------------------------------------------
+
+def fourcc(text):
+    return ord(text[0]) | ord(text[1]) << 8 | ord(text[2]) << 16 | ord(text[3]) << 24
+
+
+def fourcc_text(value):
+    return ''.join(chr(value >> shift & 0xff) for shift in (0, 8, 16, 24))
+
+
+NV12 = fourcc('NV12')
+YUYV = fourcc('YUYV')
+SUPPORTED = (NV12, YUYV)   # in order of preference
+
+BUF_TYPE_VIDEO_CAPTURE = 1
+MEMORY_MMAP = 1
+FIELD_NONE = 1
+CAP_VIDEO_CAPTURE = 0x00000001
+CAP_VIDEO_M2M_MPLANE = 0x00004000
+CAP_VIDEO_M2M = 0x00008000
+CAP_STREAMING = 0x04000000
+CAP_DEVICE_CAPS = 0x80000000
+FRMSIZE_TYPE_DISCRETE = 1
+CID_CAMERA_ORIENTATION = 0x009a0922
+CID_CAMERA_SENSOR_ROTATION = 0x009a0923
+ORIENTATION_FRONT, ORIENTATION_BACK, ORIENTATION_EXTERNAL = 0, 1, 2
+
+u8, u32, s32 = ctypes.c_uint8, ctypes.c_uint32, ctypes.c_int32
+
+
+class Capability(ctypes.Structure):
+    _fields_ = [('driver', ctypes.c_char * 16), ('card', ctypes.c_char * 32), ('bus_info', ctypes.c_char * 32),
+                ('version', u32), ('capabilities', u32), ('device_caps', u32), ('reserved', u32 * 3)]
+
+
+class FmtDesc(ctypes.Structure):
+    _fields_ = [('index', u32), ('type', u32), ('flags', u32), ('description', ctypes.c_char * 32),
+                ('pixelformat', u32), ('mbus_code', u32), ('reserved', u32 * 3)]
+
+
+class PixFormat(ctypes.Structure):
+    _fields_ = [('width', u32), ('height', u32), ('pixelformat', u32), ('field', u32), ('bytesperline', u32),
+                ('sizeimage', u32), ('colorspace', u32), ('priv', u32), ('flags', u32), ('ycbcr_enc', u32),
+                ('quantization', u32), ('xfer_func', u32)]
+
+
+class _FormatUnion(ctypes.Union):
+    # 200 bytes, aligned as the kernel's union, which holds pointers (struct v4l2_window).
+    _fields_ = [('pix', PixFormat), ('raw', u8 * 200), ('_align', ctypes.c_void_p)]
+
+
+class Format(ctypes.Structure):
+    _fields_ = [('type', u32), ('fmt', _FormatUnion)]
+
+
+class RequestBuffers(ctypes.Structure):
+    _fields_ = [('count', u32), ('type', u32), ('memory', u32), ('capabilities', u32), ('flags', u8),
+                ('reserved', u8 * 3)]
+
+
+class TimeVal(ctypes.Structure):
+    _fields_ = [('tv_sec', ctypes.c_long), ('tv_usec', ctypes.c_long)]
+
+
+class TimeCode(ctypes.Structure):
+    _fields_ = [('type', u32), ('flags', u32), ('frames', u8), ('seconds', u8), ('minutes', u8), ('hours', u8),
+                ('userbits', u8 * 4)]
+
+
+class _BufferM(ctypes.Union):
+    _fields_ = [('offset', u32), ('userptr', ctypes.c_ulong), ('planes', ctypes.c_void_p), ('fd', s32)]
+
+
+class Buffer(ctypes.Structure):
+    _fields_ = [('index', u32), ('type', u32), ('bytesused', u32), ('flags', u32), ('field', u32),
+                ('timestamp', TimeVal), ('timecode', TimeCode), ('sequence', u32), ('memory', u32),
+                ('m', _BufferM), ('length', u32), ('reserved2', u32), ('request_fd', s32)]
+
+
+class Control(ctypes.Structure):
+    _fields_ = [('id', u32), ('value', s32)]
+
+
+class FrmSizeEnum(ctypes.Structure):
+    _fields_ = [('index', u32), ('pixel_format', u32), ('type', u32), ('a', u32), ('b', u32), ('c', u32),
+                ('d', u32), ('e', u32), ('f', u32), ('reserved', u32 * 2)]
+
+
+def _ioc(direction, number, struct):
+    return direction << 30 | ctypes.sizeof(struct) << 16 | ord('V') << 8 | number
+
+
+_R, _W, _RW = 2, 1, 3
+VIDIOC_QUERYCAP = _ioc(_R, 0, Capability)
+VIDIOC_ENUM_FMT = _ioc(_RW, 2, FmtDesc)
+VIDIOC_S_FMT = _ioc(_RW, 5, Format)
+VIDIOC_REQBUFS = _ioc(_RW, 8, RequestBuffers)
+VIDIOC_QUERYBUF = _ioc(_RW, 9, Buffer)
+VIDIOC_QBUF = _ioc(_RW, 15, Buffer)
+VIDIOC_DQBUF = _ioc(_RW, 17, Buffer)
+VIDIOC_STREAMON = _ioc(_W, 18, ctypes.c_int)
+VIDIOC_STREAMOFF = _ioc(_W, 19, ctypes.c_int)
+VIDIOC_G_CTRL = _ioc(_RW, 27, Control)
+VIDIOC_ENUM_FRAMESIZES = _ioc(_RW, 74, FrmSizeEnum)
+
+
+def ioctl(fd, request, arg):
+    fcntl.ioctl(fd, request, arg, True)
+    return arg
+
+
+class Camera:
+    """A capture node: its path, name, what it captures and how its picture is turned."""
+
+    def __init__(self, path, card, formats, orientation=None, sensor_rotation=None):
+        self.path, self.card, self.formats = path, card, list(formats)
+        self.orientation, self.sensor_rotation = orientation, sensor_rotation
+        self.label = card
+
+    @property
+    def rotation(self):
+        """The clockwise quarter turns, in degrees, that put the picture upright on the device.
+        V4L2's sensor rotation is the counter-clockwise correction; without it, none."""
+        return (360 - (self.sensor_rotation or 0)) % 360
+
+    @property
+    def mirrored(self):
+        """A front camera's preview is a mirror, as people expect to see themselves."""
+        return self.orientation == ORIENTATION_FRONT
+
+    @property
+    def pixelformat(self):
+        return next(f for f in SUPPORTED if f in self.formats)
+
+    def __repr__(self):
+        return f'Camera({self.path!r}, {self.card!r})'
+
+
+def probe(path):
+    """What a node says about itself, or None when it is no camera this app can show."""
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        cap = ioctl(fd, VIDIOC_QUERYCAP, Capability())
+        caps = cap.device_caps if cap.capabilities & CAP_DEVICE_CAPS else cap.capabilities
+        formats = []
+        if caps & CAP_VIDEO_CAPTURE:
+            for index in range(64):
+                try:
+                    formats.append(ioctl(fd, VIDIOC_ENUM_FMT, FmtDesc(index=index, type=BUF_TYPE_VIDEO_CAPTURE)).pixelformat)
+                except OSError:
+                    break
+
+        def control(cid):
+            try:
+                return ioctl(fd, VIDIOC_G_CTRL, Control(id=cid)).value
+            except OSError:
+                return None
+
+        return {'card': cap.card.decode(errors='replace').strip(), 'caps': caps, 'formats': formats,
+                'orientation': control(CID_CAMERA_ORIENTATION), 'sensor_rotation': control(CID_CAMERA_SENSOR_ROTATION)}
+    finally:
+        os.close(fd)
+
+
+def node_number(path):
+    match = re.search(r'(\d+)$', str(path))
+    return int(match.group(1)) if match else 0
+
+
+def short_label(card):
+    """'Rear camera' -> 'Rear'; a product's own name ('USB Camera') stays as it is."""
+    label = re.sub(r'\s+camera$', '', card).strip()
+    return label or card or 'Camera'
+
+
+def find_cameras(nodes=None, probe=probe):
+    """The cameras among NODES (default /dev/video*), in node order, and the reasons any
+    node that looked like one could not be opened."""
+    if nodes is None:
+        nodes = [str(p) for p in Path('/dev').glob('video*')]
+    cameras, errors = [], []
+    for path in sorted(nodes, key=node_number):
+        try:
+            info = probe(path)
+        except OSError as error:
+            errors.append(f'{path}: {error.strerror or error}')
+            continue
+        if not info:
+            continue
+        caps = info['caps']
+        if not caps & CAP_VIDEO_CAPTURE or not caps & CAP_STREAMING or caps & (CAP_VIDEO_M2M | CAP_VIDEO_M2M_MPLANE):
+            continue
+        if not any(f in info['formats'] for f in SUPPORTED):
+            continue
+        cameras.append(Camera(path, info['card'] or Path(path).name, info['formats'],
+                              info.get('orientation'), info.get('sensor_rotation')))
+    labels = [short_label(c.card) for c in cameras]
+    for camera, label in zip(cameras, labels):
+        camera.label = label if labels.count(label) == 1 else f'{label} ({Path(camera.path).name})'
+    return cameras, errors
+
+
+def largest_size(sizes):
+    return max(sizes, key=lambda s: (s[0] * s[1], s[0]), default=None)
+
+
+def frame_sizes(fd, pixelformat):
+    sizes = []
+    for index in range(64):
+        try:
+            e = ioctl(fd, VIDIOC_ENUM_FRAMESIZES, FrmSizeEnum(index=index, pixel_format=pixelformat))
+        except OSError:
+            break
+        if e.type == FRMSIZE_TYPE_DISCRETE:
+            sizes.append((e.a, e.b))
+        else:   # stepwise or continuous: the largest it allows
+            sizes.append((e.b, e.e))
+            break
+    return sizes
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_mmap = getattr(_libc, 'mmap64', _libc.mmap)
+_mmap.restype = ctypes.c_void_p
+_mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]
+_munmap = _libc.munmap
+_munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+
+class Stream:
+    """One node streaming into mmap'd buffers. close() always stops it, unmaps and closes."""
+
+    def __init__(self, camera, size):
+        self.camera, self.fd, self.maps, self.streaming = camera, None, [], False
+        self.fd = os.open(camera.path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            fmt = Format(type=BUF_TYPE_VIDEO_CAPTURE)
+            pix = fmt.fmt.pix
+            pix.width, pix.height, pix.pixelformat, pix.field = size[0], size[1], camera.pixelformat, FIELD_NONE
+            ioctl(self.fd, VIDIOC_S_FMT, fmt)
+            if pix.pixelformat not in SUPPORTED:
+                raise OSError(errno.EINVAL, f'the driver chose {fourcc_text(pix.pixelformat)}')
+            self.width, self.height, self.pixelformat = pix.width, pix.height, pix.pixelformat
+            self.stride = pix.bytesperline or pix.width * (2 if pix.pixelformat == YUYV else 1)
+            self.sizeimage = pix.sizeimage
+            request = ioctl(self.fd, VIDIOC_REQBUFS, RequestBuffers(count=BUFFERS, type=BUF_TYPE_VIDEO_CAPTURE,
+                                                                     memory=MEMORY_MMAP))
+            for index in range(request.count):
+                buf = ioctl(self.fd, VIDIOC_QUERYBUF, Buffer(index=index, type=BUF_TYPE_VIDEO_CAPTURE, memory=MEMORY_MMAP))
+                address = _mmap(None, buf.length, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, self.fd, buf.m.offset)
+                if address in (None, MAP_FAILED):
+                    raise OSError(ctypes.get_errno(), 'mmap failed')
+                self.maps.append((address, buf.length))
+                ioctl(self.fd, VIDIOC_QBUF, Buffer(index=index, type=BUF_TYPE_VIDEO_CAPTURE, memory=MEMORY_MMAP))
+            ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(BUF_TYPE_VIDEO_CAPTURE))
+            self.streaming = True
+            self.poll = select.poll()
+            self.poll.register(self.fd, select.POLLIN)
+        except BaseException:
+            self.close()
+            raise
+
+    def dequeue(self, timeout):
+        """The next filled buffer (index, address, bytesused), or None after TIMEOUT seconds."""
+        if not self.poll.poll(int(timeout * 1000)):
+            return None
+        buf = Buffer(type=BUF_TYPE_VIDEO_CAPTURE, memory=MEMORY_MMAP)
+        try:
+            ioctl(self.fd, VIDIOC_DQBUF, buf)
+        except BlockingIOError:
+            return None
+        return buf.index, self.maps[buf.index][0], buf.bytesused
+
+    def requeue(self, index):
+        ioctl(self.fd, VIDIOC_QBUF, Buffer(index=index, type=BUF_TYPE_VIDEO_CAPTURE, memory=MEMORY_MMAP))
+
+    def close(self):
+        if self.fd is None:
+            return
+        if self.streaming:
+            try:
+                ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(BUF_TYPE_VIDEO_CAPTURE))
+            except OSError:
+                pass
+            self.streaming = False
+        for address, length in self.maps:
+            _munmap(address, length)
+        self.maps = []
+        try:
+            ioctl(self.fd, VIDIOC_REQBUFS, RequestBuffers(count=0, type=BUF_TYPE_VIDEO_CAPTURE, memory=MEMORY_MMAP))
+        except OSError:
+            pass
+        os.close(self.fd)
+        self.fd = None
+
+    def frame_bytes(self):
+        """The bytes one frame needs: the padded stride, not the width."""
+        return self.stride * self.height * 3 // 2 if self.pixelformat == NV12 else self.stride * self.height
+
+
+# --- Conversion (libswscale) -------------------------------------------------
+
+def source_planes(address, pixelformat, stride, height, vflip=False):
+    """The plane pointers and strides of a frame at ADDRESS, read bottom row first when
+    VFLIP: an NV12 frame's chroma plane starts after STRIDE x HEIGHT bytes of luma,
+    and padding at the end of each row is left out by reading WIDTH of every STRIDE."""
+    if pixelformat == NV12:
+        planes = [(address, stride, height), (address + stride * height, stride, (height + 1) // 2)]
+    elif pixelformat == YUYV:
+        planes = [(address, stride, height)]
+    else:
+        raise ValueError(f'unsupported format {fourcc_text(pixelformat)}')
+    pointers, strides = [], []
+    for start, pitch, rows in planes:
+        if vflip:
+            pointers.append(start + pitch * (rows - 1))
+            strides.append(-pitch)
+        else:
+            pointers.append(start)
+            strides.append(pitch)
+    return pointers, strides
+
+
+def _load(names):
+    for name in names:
+        if not name:
+            continue
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    raise OSError(f'none of {", ".join(n for n in names if n)} could be loaded')
+
+
+SWS_FAST_BILINEAR, SWS_BILINEAR = 1, 2
+
+
+class Scaler:
+    """libswscale through ctypes: any of SUPPORTED to BGRx (cairo's RGB24) or RGB24."""
+
+    def __init__(self):
+        self.sws = _load([ctypes.util.find_library('swscale'), 'libswscale.so.10', 'libswscale.so.9', 'libswscale.so.8',
+                          'libswscale.so'])
+        avutil = _load([ctypes.util.find_library('avutil'), 'libavutil.so.61', 'libavutil.so.60', 'libavutil.so.59',
+                        'libavutil.so'])
+        avutil.av_get_pix_fmt.restype = ctypes.c_int
+        avutil.av_get_pix_fmt.argtypes = [ctypes.c_char_p]
+        self.formats = {name: avutil.av_get_pix_fmt(name.encode()) for name in ('nv12', 'yuyv422', 'bgr0', 'rgb24')}
+        self.v4l2 = {NV12: self.formats['nv12'], YUYV: self.formats['yuyv422']}
+        s = self.sws
+        s.sws_getCachedContext.restype = ctypes.c_void_p
+        s.sws_getCachedContext.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.c_void_p]
+        s.sws_scale.restype = ctypes.c_int
+        s.sws_scale.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
+                                ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
+                                ctypes.POINTER(ctypes.c_int)]
+        s.sws_freeContext.argtypes = [ctypes.c_void_p]
+        self.context = None
+
+    def scale(self, address, pixelformat, width, height, stride, dst, dst_width, dst_height, dst_stride,
+              dst_format='bgr0', vflip=False, flags=SWS_FAST_BILINEAR):
+        """Convert the frame at ADDRESS into DST (an address), scaled to DST_WIDTH x DST_HEIGHT."""
+        context = self.sws.sws_getCachedContext(self.context, width, height, self.v4l2[pixelformat], dst_width,
+                                                dst_height, self.formats[dst_format], flags, None, None, None)
+        if not context:
+            raise RuntimeError(f'swscale cannot convert {width}x{height} to {dst_width}x{dst_height}')
+        self.context = context
+        pointers, strides = source_planes(address, pixelformat, stride, height, vflip)
+        src = (ctypes.c_void_p * 4)(*pointers)
+        src_stride = (ctypes.c_int * 4)(*strides)
+        out = (ctypes.c_void_p * 4)(dst)
+        out_stride = (ctypes.c_int * 4)(dst_stride)
+        rows = self.sws.sws_scale(context, src, src_stride, 0, height, out, out_stride)
+        if rows <= 0:
+            raise RuntimeError('swscale converted nothing')
+
+    def close(self):
+        if self.context:
+            self.sws.sws_freeContext(self.context)
+            self.context = None
+
+
+# --- Geometry ------------------------------------------------------------------
+
+def fit(frame_width, frame_height, rotation, area_width, area_height):
+    """The size to scale a frame to before turning it ROTATION degrees, so that turned it
+    fills AREA as far as it can without cropping (letterboxed): (width, height) before
+    the turn, and the turned picture's (width, height)."""
+    turned = rotation % 180 == 90
+    shown_w, shown_h = (frame_height, frame_width) if turned else (frame_width, frame_height)
+    if min(shown_w, shown_h, area_width, area_height) <= 0:
+        return (0, 0), (0, 0)
+    scale = min(area_width / shown_w, area_height / shown_h)
+    out_w, out_h = max(1, int(shown_w * scale)), max(1, int(shown_h * scale))
+    return ((out_h, out_w) if turned else (out_w, out_h)), (out_w, out_h)
+
+
+def still_path(directory, when=None):
+    when = when or datetime.datetime.now()
+    base = Path(directory) / when.strftime('Photo %Y-%m-%d %H.%M.%S')
+    path, n = Path(f'{base}.jpg'), 1
+    while path.exists():
+        n += 1
+        path = Path(f'{base} {n}.jpg')
+    return path
+
+
+# --- The window ----------------------------------------------------------------
+
+class Frame:
+    """A converted picture in cairo's RGB24 (BGRx), before it is turned for the screen."""
+
+    def __init__(self, cairo, width, height):
+        self.width, self.height, self.stride = width, height, width * 4
+        self.data = bytearray(self.stride * height)
+        self.pointer = ctypes.addressof((ctypes.c_char * len(self.data)).from_buffer(self.data))
+        self.cairo = cairo
+        self.surface = cairo.cairo_image_surface_create_for_data(self.pointer, 1, width, height, self.stride)
+        self.rotation, self.mirror_in_draw, self.shown = 0, False, (width, height)
+
+    def __del__(self):
+        if getattr(self, 'surface', None):
+            self.cairo.cairo_surface_destroy(self.surface)
+            self.surface = None
+
+
+def load_cairo():
+    cairo = _load([ctypes.util.find_library('cairo'), 'libcairo.so.2'])
+    vp, d, i = ctypes.c_void_p, ctypes.c_double, ctypes.c_int
+    for name, res, args in (
+            ('cairo_image_surface_create_for_data', vp, [vp, i, i, i, i]),
+            ('cairo_surface_destroy', None, [vp]), ('cairo_surface_mark_dirty', None, [vp]),
+            ('cairo_save', None, [vp]), ('cairo_restore', None, [vp]),
+            ('cairo_set_source_rgb', None, [vp, d, d, d]), ('cairo_paint', None, [vp]),
+            ('cairo_scale', None, [vp, d, d]), ('cairo_translate', None, [vp, d, d]), ('cairo_rotate', None, [vp, d]),
+            ('cairo_set_source_surface', None, [vp, vp, d, d]), ('cairo_get_source', vp, [vp]),
+            ('cairo_pattern_set_filter', None, [vp, i])):
+        fn = getattr(cairo, name)
+        fn.restype, fn.argtypes = res, args
+    return cairo
+
+
+CAIRO_FILTER_NEAREST = 3
+DRAW_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def gobject_pointer(obj):
+    get = ctypes.pythonapi.PyCapsule_GetPointer
+    get.restype, get.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+    return get(obj.__gpointer__, None)
+
+
+CSS = b'''
+window, .camera-view { background: black; }
+.camera-status { color: white; background: rgba(0,0,0,0.45); border-radius: 999px; padding: 4px 14px;
+                 font-weight: bold; margin-top: 10px; }
+.camera-message { color: white; font-size: 120%; }
+.camera-switch { background: rgba(0,0,0,0.45); border-radius: 999px; padding: 4px; margin-bottom: 14px; }
+.camera-switch button { color: white; background: none; border: none; box-shadow: none; border-radius: 999px;
+                        min-height: 40px; min-width: 76px; padding: 0 10px; font-weight: bold; }
+.camera-switch button:checked { background: rgba(255,255,255,0.92); color: black; }
+.camera-shutter { background: white; border: 4px solid rgba(255,255,255,0.45); border-radius: 999px;
+                  min-width: 64px; min-height: 64px; padding: 0; margin-bottom: 12px; box-shadow: none; }
+.camera-shutter:active { background: #cccccc; }
+.camera-shutter:disabled { background: #777777; }
+'''
+
+
+def main():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+
+    GLib.set_prgname(APP_ID)
+
+    class Worker(threading.Thread):
+        """Owns the capture: opens the wanted camera, converts its frames and hands them over."""
+
+        def __init__(self, view):
+            super().__init__(name='capture', daemon=True)
+            self.view = view
+            self.lock = threading.Lock()
+            self.wake = threading.Event()
+            self.want, self.quit, self.still_wanted = None, False, False
+            self.ready, self.free = None, []
+            self.scaler = Scaler()
+            self.captured = 0   # frames from every camera, only ever counted up
+
+        def select(self, camera):
+            with self.lock:
+                self.want = camera
+            self.wake.set()
+
+        def take_still(self):
+            with self.lock:
+                self.still_wanted = True
+            self.wake.set()
+
+        def stop(self):
+            with self.lock:
+                self.quit = True
+            self.wake.set()
+
+        def run(self):
+            stream = None
+            mine = None
+            try:
+                while True:
+                    with self.lock:
+                        if self.quit:
+                            break
+                        want, still = self.want, self.still_wanted
+                        self.still_wanted = False
+                    if stream and stream.camera is not want:
+                        stream.close()
+                        stream = None
+                    if want and still:
+                        if stream:
+                            stream.close()
+                            stream = None
+                        self.still(want)
+                    if want and stream is None:
+                        try:
+                            stream = Stream(want, PREVIEW_SIZE)
+                        except OSError as error:
+                            log(f'{want.path}: {error}')
+                            GLib.idle_add(self.view.failed, want, error.strerror or str(error))
+                            with self.lock:
+                                if self.want is want:
+                                    self.want = None
+                            continue
+                        log(f'{want.card} ({want.path}): {stream.width}x{stream.height} '
+                            f'{fourcc_text(stream.pixelformat)}, stride {stream.stride}')
+                    if stream is None:
+                        self.wake.wait(0.5)
+                        self.wake.clear()
+                        continue
+                    try:
+                        got = stream.dequeue(0.25)
+                    except OSError as error:
+                        log(f'{want.path}: {error}')
+                        GLib.idle_add(self.view.failed, want, error.strerror or str(error))
+                        stream.close()
+                        stream = None
+                        with self.lock:
+                            if self.want is want:
+                                self.want = None
+                        continue
+                    if not got:
+                        continue
+                    index, address, used = got
+                    try:
+                        if used >= stream.frame_bytes():
+                            mine = self.convert(stream, address, mine)
+                    finally:
+                        stream.requeue(index)
+                    self.captured += 1
+            finally:
+                if stream:
+                    stream.close()
+                self.scaler.close()
+
+        def convert(self, stream, address, frame):
+            camera = stream.camera
+            area_w, area_h = self.view.area
+            rotation = camera.rotation
+            _, shown = fit(stream.width, stream.height, rotation, area_w, area_h)
+            if not shown[0]:
+                return frame
+            # Converted at its own size: the draw scales it as it turns it, for
+            # half the time swscale takes to scale it (measured on an A10).
+            w, h = stream.width, stream.height
+            if frame is None or (frame.width, frame.height) != (w, h):
+                frame = None
+                with self.lock:
+                    while self.free:
+                        candidate = self.free.pop()
+                        if (candidate.width, candidate.height) == (w, h):
+                            frame = candidate
+                            break
+                frame = frame or Frame(self.view.cairo, w, h)
+            # A mirror across the turned picture's width flips the frame's rows
+            # when the turn is a quarter one, which swscale does for free.
+            vflip = camera.mirrored and rotation % 180 == 90
+            self.scaler.scale(address, stream.pixelformat, stream.width, stream.height, stream.stride,
+                              frame.pointer, w, h, frame.stride, vflip=vflip)
+            frame.rotation, frame.shown = rotation, shown
+            frame.mirror_in_draw = camera.mirrored and not vflip
+            frame.camera = camera
+            with self.lock:
+                old, self.ready = self.ready, frame
+                post = old is None
+                if old is None:
+                    old = self.free.pop() if self.free else None
+            if post:
+                GLib.idle_add(self.view.new_frame)
+            return old
+
+        def still(self, camera):
+            """A photo at the camera's largest size, upright, not mirrored, into Pictures."""
+            GLib.idle_add(self.view.status_note, 'Taking a photo…')
+            try:
+                fd = os.open(camera.path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    size = largest_size(frame_sizes(fd, camera.pixelformat)) or PREVIEW_SIZE
+                finally:
+                    os.close(fd)
+                stream = Stream(camera, size)
+                try:
+                    deadline, got = time.monotonic() + STILL_SETTLE_SECONDS, None
+                    while True:
+                        got = stream.dequeue(5)
+                        if got is None:
+                            raise OSError(errno.ETIMEDOUT, 'no frame from the camera')
+                        if time.monotonic() >= deadline and got[2] >= stream.frame_bytes():
+                            break
+                        stream.requeue(got[0])
+                    w, h = stream.width, stream.height
+                    data = bytearray(w * 3 * h)
+                    pointer = ctypes.addressof((ctypes.c_char * len(data)).from_buffer(data))
+                    self.scaler.scale(got[1], stream.pixelformat, w, h, stream.stride, pointer, w, h, w * 3,
+                                      dst_format='rgb24', flags=SWS_BILINEAR)
+                finally:
+                    stream.close()
+                pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, False, 8,
+                                                         w, h, w * 3)
+                del data
+                turn = {90: GdkPixbuf.PixbufRotation.CLOCKWISE, 180: GdkPixbuf.PixbufRotation.UPSIDEDOWN,
+                        270: GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE}.get(camera.rotation)
+                if turn is not None:
+                    pixbuf = pixbuf.rotate_simple(turn)
+                folder = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+                              or Path.home() / 'Pictures')
+                folder.mkdir(parents=True, exist_ok=True)
+                path = still_path(folder)
+                pixbuf.savev(str(path), 'jpeg', ['quality'], ['92'])
+                log(f'saved {path} ({w}x{h})')
+                GLib.idle_add(self.view.status_note, f'Saved {path.name}')
+            except (OSError, GLib.Error, RuntimeError) as error:
+                log(f'photo failed: {error}')
+                GLib.idle_add(self.view.status_note, f'Photo failed: {getattr(error, "strerror", None) or error}')
+            finally:
+                GLib.idle_add(self.view.still_done)
+
+    class View:
+        def __init__(self, app):
+            self.app = app
+            self.cairo = load_cairo()
+            self.area = (0, 0)
+            self.shown = None
+            self.shown_count, self.captured_seen, self.last_tick = 0, 0, time.monotonic()
+            self.note, self.note_until = None, 0
+            self.cameras, errors = find_cameras()
+            log('cameras: ' + (', '.join(f'{c.label}={c.path}' for c in self.cameras) or 'none'))
+
+            window = self.window = Gtk.ApplicationWindow(application=app, title='Camera')
+            window.set_default_size(432, 768)
+            window.set_icon_name(APP_ID)
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                     Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            overlay = Gtk.Overlay()
+            window.add(overlay)
+            self.drawing = Gtk.DrawingArea()
+            self.drawing.get_style_context().add_class('camera-view')
+            overlay.add(self.drawing)
+            self.drawing.connect('size-allocate', self.allocated)
+            # The draw signal's cairo_t reaches Python only with pycairo, which the
+            # image lacks: connect a C callback that draws with libcairo itself.
+            self.draw_callback = DRAW_CALLBACK(self.draw)
+            gobject = ctypes.CDLL('libgobject-2.0.so.0')
+            gobject.g_signal_connect_data.restype = ctypes.c_ulong
+            gobject.g_signal_connect_data.argtypes = [ctypes.c_void_p, ctypes.c_char_p, DRAW_CALLBACK, ctypes.c_void_p,
+                                                      ctypes.c_void_p, ctypes.c_int]
+            gobject.g_signal_connect_data(gobject_pointer(self.drawing), b'draw', self.draw_callback, None, None, 0)
+
+            self.status = Gtk.Label(halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
+            self.status.get_style_context().add_class('camera-status')
+            overlay.add_overlay(self.status)
+
+            if not self.cameras:
+                text = 'No camera found.\nThis device has no camera\nthat Omarchy can show.'
+                if errors:
+                    text += '\n\n' + '\n'.join(errors)
+                message = Gtk.Label(label=text, justify=Gtk.Justification.CENTER, wrap=True,
+                                    halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+                message.get_style_context().add_class('camera-message')
+                overlay.add_overlay(message)
+                self.status.set_no_show_all(True)
+                self.worker = None
+            else:
+                controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, halign=Gtk.Align.CENTER,
+                                   valign=Gtk.Align.END)
+                self.shutter = Gtk.Button(halign=Gtk.Align.CENTER, can_focus=False)
+                self.shutter.get_style_context().add_class('camera-shutter')
+                self.shutter.set_tooltip_text('Take a photo')
+                self.shutter.connect('clicked', self.shoot)
+                controls.pack_start(self.shutter, False, False, 0)
+                switch = Gtk.Box(halign=Gtk.Align.CENTER)
+                switch.get_style_context().add_class('camera-switch')
+                self.buttons = []
+                for camera in self.cameras:
+                    button = Gtk.ToggleButton(label=camera.label, can_focus=False)
+                    button.connect('toggled', self.toggled, camera)
+                    switch.pack_start(button, False, False, 0)
+                    self.buttons.append(button)
+                if len(self.cameras) > 1:
+                    controls.pack_start(switch, False, False, 0)
+                overlay.add_overlay(controls)
+                self.worker = Worker(self)
+                self.worker.start()
+                self.current = None
+                self.buttons[0].set_active(True)
+                GLib.timeout_add(1000, self.tick)
+            window.connect('destroy', lambda *_: self.shutdown())
+            window.show_all()
+
+        # Capture-thread callbacks run here, on the main thread, by GLib.idle_add.
+        def new_frame(self):
+            worker = self.worker
+            if worker is None:
+                return False
+            with worker.lock:
+                frame, worker.ready = worker.ready, None
+                if frame is not None and self.shown is not None:
+                    worker.free.append(self.shown)
+            if frame is not None:
+                self.shown = frame
+                self.shown_count += 1
+                self.drawing.queue_draw()
+            return False
+
+        def failed(self, camera, reason):
+            if camera is self.current:
+                self.status_note(f'{camera.label}: {reason}', seconds=3600)
+            return False
+
+        def status_note(self, text, seconds=3):
+            self.note, self.note_until = text, time.monotonic() + seconds
+            self.status.set_text(text)
+            self.status.show()
+            return False
+
+        def still_done(self):
+            self.shutter.set_sensitive(True)
+            return False
+
+        def tick(self):
+            if self.worker is None:
+                return False
+            now = time.monotonic()
+            elapsed = now - self.last_tick
+            captured = self.worker.captured
+            fps = (captured - self.captured_seen) / elapsed
+            shown = self.shown_count / elapsed
+            self.last_tick, self.captured_seen, self.shown_count = now, captured, 0
+            if self.current:
+                log(f'{self.current.label}: {fps:.1f} fps captured, {shown:.1f} shown')
+                if now >= self.note_until:
+                    self.status.set_text(f'{self.current.label} · {fps:.0f} fps')
+            return True
+
+        def toggled(self, button, camera):
+            if not button.get_active():
+                if camera is self.current:   # one is always chosen
+                    button.set_active(True)
+                return
+            if camera is self.current:
+                return
+            self.current = camera
+            for other in self.buttons:
+                if other is not button and other.get_active():
+                    other.set_active(False)
+            self.note_until = 0
+            self.status.set_text(camera.label)
+            self.worker.select(camera)
+
+        def choose(self, label):
+            for camera, button in zip(self.cameras, self.buttons if self.worker else []):
+                if label in (camera.label, camera.path):
+                    button.set_active(True)
+                    return
+            log(f'no camera {label!r}')
+
+        def shoot(self, _button):
+            if not self.shutter.get_sensitive():
+                return
+            self.shutter.set_sensitive(False)
+            self.worker.take_still()
+
+        def allocated(self, widget, allocation):
+            scale = widget.get_scale_factor()
+            self.area = (allocation.width * scale, allocation.height * scale)
+
+        def draw(self, widget, cr, _data):
+            c = self.cairo
+            c.cairo_set_source_rgb(cr, 0, 0, 0)
+            c.cairo_paint(cr)
+            frame = self.shown
+            if frame is None:
+                return 1
+            scale = self.drawing.get_scale_factor()
+            area_w, area_h = self.area
+            turned = frame.rotation % 180 == 90
+            shown_w, shown_h = frame.shown
+            zoom = shown_w / (frame.height if turned else frame.width)
+            c.cairo_save(cr)
+            # In device pixels. Nearest, not bilinear: bilinear held 21 fps, not 30,
+            # on an A10, and at 1920x1080 on a 1080x1920 panel the compositor's
+            # scale from GTK's whole-number buffer scale undoes the zoom.
+            c.cairo_scale(cr, 1 / scale, 1 / scale)
+            c.cairo_translate(cr, (area_w - shown_w) // 2, (area_h - shown_h) // 2)
+            if frame.mirror_in_draw:
+                c.cairo_translate(cr, shown_w, 0)
+                c.cairo_scale(cr, -1, 1)
+            if frame.rotation == 90:
+                c.cairo_translate(cr, shown_w, 0)
+            elif frame.rotation == 180:
+                c.cairo_translate(cr, shown_w, shown_h)
+            elif frame.rotation == 270:
+                c.cairo_translate(cr, 0, shown_h)
+            if frame.rotation:
+                c.cairo_rotate(cr, math.radians(frame.rotation))
+            if zoom != 1:
+                c.cairo_scale(cr, zoom, zoom)
+            c.cairo_surface_mark_dirty(frame.surface)
+            c.cairo_set_source_surface(cr, frame.surface, 0, 0)
+            c.cairo_pattern_set_filter(c.cairo_get_source(cr), CAIRO_FILTER_NEAREST)
+            c.cairo_paint(cr)
+            c.cairo_restore(cr)
+            return 1
+
+        def shutdown(self):
+            if self.worker:
+                self.worker.stop()
+                self.worker.join(5)
+                if self.worker.is_alive():
+                    log('the capture thread did not stop')
+                self.worker = None
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id=APP_ID)
+            self.view = None
+
+        def do_startup(self):
+            Gtk.Application.do_startup(self)
+            # For scripts and tests, as the buttons:
+            #   gdbus call --session --dest org.omarchy.camera --object-path /org/omarchy/camera \
+            #     --method org.gtk.Actions.Activate camera "[<'Front'>]" {}
+            choose = Gio.SimpleAction.new('camera', GLib.VariantType.new('s'))
+            choose.connect('activate', lambda _a, label: self.view and self.view.choose(label.get_string()))
+            self.add_action(choose)
+            photo = Gio.SimpleAction.new('photo', None)
+            photo.connect('activate', lambda *_: self.view and self.view.worker and self.view.shoot(None))
+            self.add_action(photo)
+
+        def do_activate(self):
+            if self.view:
+                self.view.window.present()
+                return
+            self.view = View(self)
+
+        def do_shutdown(self):
+            if self.view:
+                self.view.shutdown()
+            Gtk.Application.do_shutdown(self)
+
+    app = App()
+    try:
+        gi.require_version('GLibUnix', '2.0')
+        from gi.repository import GLibUnix
+        add_signal = GLibUnix.signal_add
+    except (ImportError, ValueError):
+        add_signal = GLib.unix_signal_add
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        add_signal(GLib.PRIORITY_DEFAULT, signum, lambda: (app.quit(), False)[1])
+    return app.run(sys.argv[:1])
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--version']:
+        print(f'omarchy-camera {VERSION}')
+        sys.exit(0)
+    sys.exit(main())
